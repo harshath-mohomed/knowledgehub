@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import uuid
@@ -13,6 +14,7 @@ from docx import Document as DocxDocument
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from app.services.intelligence import extract_document as extract_structured_document, make_chunks
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = APP_DIR.parent.parent
@@ -30,7 +32,7 @@ STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 app = FastAPI(
     title="KnowledgeHub API",
     description="Local-first personal knowledge management system",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 app.add_middleware(
@@ -69,6 +71,36 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_documents_uploaded_at "
             "ON documents(uploaded_at DESC)"
         )
+        # Phase 2 migration: keep all Phase 1 documents and add intelligence metadata.
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        additions = {
+            "extraction_method": "TEXT",
+            "extraction_warnings": "TEXT NOT NULL DEFAULT '[]'",
+            "extracted_at": "TEXT",
+            "word_count": "INTEGER NOT NULL DEFAULT 0",
+            "section_count": "INTEGER NOT NULL DEFAULT 0",
+            "chunk_count": "INTEGER NOT NULL DEFAULT 0",
+            "ocr_pages": "TEXT NOT NULL DEFAULT '[]'",
+        }
+        for column, sql_type in additions.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE documents ADD COLUMN {column} {sql_type}")
+        conn.execute("""CREATE TABLE IF NOT EXISTS document_sections (
+            id TEXT PRIMARY KEY, document_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            heading TEXT, content TEXT NOT NULL, element_type TEXT NOT NULL DEFAULT 'text',
+            page_start INTEGER, page_end INTEGER,
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+            UNIQUE(document_id, ordinal))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS document_chunks (
+            id TEXT PRIMARY KEY, document_id TEXT NOT NULL, section_id TEXT,
+            chunk_index INTEGER NOT NULL, content TEXT NOT NULL, page_start INTEGER,
+            page_end INTEGER, token_estimate INTEGER NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE,
+            FOREIGN KEY(section_id) REFERENCES document_sections(id) ON DELETE SET NULL,
+            UNIQUE(document_id, chunk_index))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sections_document ON document_sections(document_id, ordinal)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_document ON document_chunks(document_id, chunk_index)")
 
 
 @app.on_event("startup")
@@ -132,12 +164,101 @@ def serialize_document(row: sqlite3.Row) -> dict:
         "page_count": row["page_count"],
         "processing_status": row["processing_status"],
         "text_length": len(row["extracted_text"]),
+        "word_count": row["word_count"] if "word_count" in row.keys() else len(row["extracted_text"].split()),
+        "section_count": row["section_count"] if "section_count" in row.keys() else 0,
+        "chunk_count": row["chunk_count"] if "chunk_count" in row.keys() else 0,
+        "extraction_method": row["extraction_method"] if "extraction_method" in row.keys() else None,
+        "extraction_warnings": json.loads(row["extraction_warnings"] or "[]") if "extraction_warnings" in row.keys() else [],
+        "ocr_pages": json.loads(row["ocr_pages"] or "[]") if "ocr_pages" in row.keys() else [],
     }
+
+
+def persist_intelligence(document_id: str, result: dict) -> dict:
+    sections = result["sections"]
+    chunks = make_chunks(sections)
+    section_ids = []
+    with get_connection() as conn:
+        conn.execute("DELETE FROM document_chunks WHERE document_id = ?", (document_id,))
+        conn.execute("DELETE FROM document_sections WHERE document_id = ?", (document_id,))
+        for item in sections:
+            section_id = str(uuid.uuid4())
+            section_ids.append(section_id)
+            conn.execute("""INSERT INTO document_sections
+                (id, document_id, ordinal, heading, content, element_type, page_start, page_end)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (section_id, document_id, item["ordinal"], item["heading"], item["content"],
+                 item["element_type"], item["page_start"], item["page_end"]))
+        for item in chunks:
+            section_id = section_ids[item["section_index"]]
+            metadata = {"document_id": document_id, "section_index": item["section_index"],
+                        "chunk_index": item["chunk_index"],
+                        "page_start": sections[item["section_index"]]["page_start"],
+                        "page_end": sections[item["section_index"]]["page_end"]}
+            conn.execute("""INSERT INTO document_chunks
+                (id, document_id, section_id, chunk_index, content, page_start, page_end,
+                 token_estimate, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), document_id, section_id, item["chunk_index"], item["content"],
+                 metadata["page_start"], metadata["page_end"], item["token_estimate"], json.dumps(metadata)))
+        full_text = result["full_text"]
+        conn.execute("""UPDATE documents SET extracted_text=?, page_count=?, processing_status='ready',
+            extraction_method=?, extraction_warnings=?, extracted_at=?, word_count=?,
+            section_count=?, chunk_count=?, ocr_pages=? WHERE id=?""",
+            (full_text, result["page_count"], result["method"], json.dumps(result["warnings"]),
+             datetime.now(timezone.utc).isoformat(), len(full_text.split()), len(sections),
+             len(chunks), json.dumps(result["ocr_pages"]), document_id))
+    return {"section_count": len(sections), "chunk_count": len(chunks),
+            "word_count": len(result["full_text"].split()), "extraction_method": result["method"],
+            "ocr_pages": result["ocr_pages"], "warnings": result["warnings"]}
+
+
+@app.get("/api/documents/{document_id}/structure")
+def get_document_structure(document_id: str):
+    with get_connection() as conn:
+        exists = conn.execute("SELECT id FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        rows = conn.execute("SELECT id, ordinal, heading, content, element_type, page_start, page_end FROM document_sections WHERE document_id = ? ORDER BY ordinal", (document_id,)).fetchall()
+    return {"document_id": document_id, "sections": [dict(row) for row in rows]}
+
+
+@app.get("/api/documents/{document_id}/chunks")
+def get_document_chunks(document_id: str, limit: int = 100, offset: int = 0):
+    if limit < 1 or limit > 500 or offset < 0:
+        raise HTTPException(status_code=400, detail="Invalid pagination values")
+    with get_connection() as conn:
+        exists = conn.execute("SELECT id FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        total = conn.execute("SELECT COUNT(*) FROM document_chunks WHERE document_id = ?", (document_id,)).fetchone()[0]
+        rows = conn.execute("SELECT id, chunk_index, content, page_start, page_end, token_estimate, metadata_json FROM document_chunks WHERE document_id = ? ORDER BY chunk_index LIMIT ? OFFSET ?", (document_id, limit, offset)).fetchall()
+    return {"document_id": document_id, "total": total, "chunks": [
+        {"id": row["id"], "chunk_index": row["chunk_index"], "content": row["content"],
+         "page_start": row["page_start"], "page_end": row["page_end"],
+         "token_estimate": row["token_estimate"], "metadata": json.loads(row["metadata_json"])}
+        for row in rows]}
+
+
+@app.post("/api/documents/{document_id}/process")
+def reprocess_document(document_id: str):
+    with get_connection() as conn:
+        row = conn.execute("SELECT stored_filename, file_type FROM documents WHERE id = ?", (document_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        conn.execute("UPDATE documents SET processing_status = 'processing' WHERE id = ?", (document_id,))
+    try:
+        result = extract_structured_document(STORAGE_DIR / row["stored_filename"], "." + row["file_type"])
+        if not result["full_text"].strip():
+            raise ValueError("No text extracted. If this is a scanned PDF, install Tesseract OCR.")
+        return persist_intelligence(document_id, result)
+    except Exception as exc:
+        with get_connection() as conn:
+            conn.execute("UPDATE documents SET processing_status = 'failed' WHERE id = ?", (document_id,))
+        raise HTTPException(status_code=422, detail=f"Processing failed: {exc}")
 
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok", "service": "KnowledgeHub API", "version": "0.1.0"}
+    return {"status": "ok", "service": "KnowledgeHub API", "version": "0.2.0"}
 
 
 @app.get("/api/documents")
@@ -233,7 +354,9 @@ async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
                 })
                 continue
 
-            extracted_text, page_count = extract_document(destination, extension)
+            structured_result = extract_structured_document(destination, extension)
+            extracted_text = structured_result["full_text"]
+            page_count = structured_result["page_count"]
             if not extracted_text.strip():
                 raise ValueError(
                     "No text could be extracted. This may be a scanned PDF; OCR "
@@ -253,6 +376,7 @@ async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
                     total_size, sha256, uploaded_at, extracted_text, page_count,
                 ))
 
+            intelligence_summary = persist_intelligence(document_id, structured_result)
             results.append({
                 "id": document_id,
                 "filename": original_name,
@@ -261,6 +385,7 @@ async def upload_documents(files: list[UploadFile] = File(...)) -> JSONResponse:
                 "file_size": total_size,
                 "text_length": len(extracted_text),
                 "page_count": page_count,
+                **intelligence_summary,
             })
 
         except (ValueError, fitz.FileDataError, RuntimeError) as exc:
