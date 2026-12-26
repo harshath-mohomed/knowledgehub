@@ -2,19 +2,26 @@
 __pycache__/
 *.py[cod]
 .venv/
-.pytest_cache/
+venv/
 
 # Node
 node_modules/
 dist/
 
-# Local data and documents
-data/
-storage/
-models/
-
-# Environment and editor
+# Environment variables
 .env
+.env.*
+
+# Local database and uploaded documents
+data/*.db
+storage/documents/*
+backups/
+
+# IDE
 .vscode/
 .idea/
 .DS_Store
+
+# Test/cache
+.pytest_cache/
+.coverage
